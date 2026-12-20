@@ -20,6 +20,7 @@ import type { CloudBrowserLifecycle } from "./cloud-browser.ts";
 import { helperEnvironment, type McpTunnelLifecycle } from "./mcp-tunnel.ts";
 import type { PendingSyncRuntime } from "./pending-sync.ts";
 import type { StatePaths } from "./paths.ts";
+import type { StorageRuntimeContext } from "./storage-location.ts";
 import {
   handleRequest,
   handleRemoteBrowserControl,
@@ -39,6 +40,7 @@ import { PythonRuntime } from "./python-runtime.ts";
 import { resolvePlaywrightRuntime } from "./playwright-runtime.ts";
 
 import { exitLocationForEdit, handleUserApi, profileWithEdits, type ProfileRoster } from "./adspower-users.ts";
+import { decodePortableProfile } from "./portable-profile.ts";
 import { localeAfterProxyExit } from "./profile-locale.ts";
 import { proxyUrl } from "./proxy.ts";
 import { CloudProfileEditor } from "./cloud-profile-editor.ts";
@@ -64,6 +66,7 @@ export interface DashboardServerOptions {
   remote?: RemoteCoordinator | null;
   appConfig?: AppConfigStore;
   paths?: StatePaths;
+  storage?: StorageRuntimeContext;
   defaultCloudUrl?: string;
   cloudAuth?: CloudAuthRuntime;
   cloudConnection?: CloudConnectionRuntime;
@@ -307,7 +310,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
   const library = agentNonce && opts.paths ? new ScriptLibrary(opts.paths.root, runtimeMode === "cloud", opts.cloudConnection, opts.defaultCloudUrl) : undefined;
   // The desktop app downloads Python for Python scripts; a source checkout uses python3.
   const python = library && resolvePlaywrightRuntime().kind === "packaged"
-    ? new PythonRuntime(join(opts.paths!.root, "runtimes"), { log })
+    ? new PythonRuntime(opts.paths!.runtimes, { log })
     : undefined;
   const runner = library && agentNonce ? new ScriptSupervisor({
     root: opts.paths!.root, library, launcher, store, admission, python,
@@ -351,6 +354,22 @@ export function serveDashboard(opts: DashboardServerOptions) {
       const { ok: _ok, ...result } = body;
       return result;
     },
+    getProfileSecrets: async (profileId) => {
+      const local = store.getProfile(profileId);
+      const profile = opts.cloudBrowser && opts.cloudConnection?.deviceId()
+        ? await opts.cloudConnection.client.getProfile(profileId)
+          .then((res) => decodePortableProfile(res.payload).profile)
+          .catch(() => local)
+        : local;
+      if (!profile) return null;
+      return {
+        username: profile.username || undefined,
+        password: profile.password || undefined,
+        email: profile.email || undefined,
+        emailPassword: profile.emailPassword || undefined,
+        twofa: profile.twofa || undefined,
+      };
+    },
     log,
   }) : undefined;
   if (library && python) {
@@ -383,7 +402,8 @@ export function serveDashboard(opts: DashboardServerOptions) {
     fetch: async (req, server) => {
       const reqUrl = new URL(req.url);
       if ((reqUrl.pathname.startsWith("/ui/api/tray/") || reqUrl.pathname === "/ui/api/scripts" || reqUrl.pathname.startsWith("/ui/api/scripts/")
-        || reqUrl.pathname === "/ui/api/agent" || reqUrl.pathname.startsWith("/ui/api/agent/"))
+        || reqUrl.pathname === "/ui/api/agent" || reqUrl.pathname.startsWith("/ui/api/agent/")
+        || reqUrl.pathname === "/ui/api/storage" || reqUrl.pathname.startsWith("/ui/api/storage/"))
         && !isLoopbackAddress(server.requestIP(req)?.address)) {
         return Response.json({ ok: false, error: "loopback access only" }, { status: 403 });
       }
@@ -424,6 +444,7 @@ export function serveDashboard(opts: DashboardServerOptions) {
         const ui = await handleUiRequest(req, launcher, store, opts.remote, {
           appConfig: opts.appConfig,
           paths: opts.paths,
+          storage: opts.storage,
           defaultCloudUrl: opts.defaultCloudUrl,
           cloudAuth: opts.cloudAuth,
           cloudConnection: opts.cloudConnection,

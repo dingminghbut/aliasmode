@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { chromiumTextBucketArgs, textBucket, textBucketFontconfig } from "./real-variation.ts";
-import { closeSync, fstatSync, mkdirSync, openSync, writeFileSync, readFileSync, readdirSync, existsSync, realpathSync, rmSync, statSync, truncateSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, mkdtempSync, openSync, writeFileSync, readFileSync, readdirSync, existsSync, realpathSync, rmSync, statSync, truncateSync } from "node:fs";
 import { join, isAbsolute, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
@@ -5810,6 +5810,33 @@ test("every proxied Chromium launch takes the proxy exit's timezone, and no answ
   }
 });
 
+test("a manual non-canonical timezone launches Chromium with canonical IANA casing", async () => {
+  const store = new ProfileStore(":memory:");
+  const proxy = { type: "http" as const, host: "proxy.example", port: "8080", user: "", pass: "" };
+  const profile = {
+    ...buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false),
+    proxy,
+    timezone: "america/los_angeles",
+    timezoneManual: true,
+  };
+  store.upsertProfile(profile);
+  const spawnedArgs: string[][] = [];
+  const launcher = newLauncher(store, fleet(), spawnedArgs, undefined, undefined, {
+    hostPlatform: "darwin",
+    hostArch: "arm64",
+    chromiumRuntimeRoot: "/fake/runtimes",
+    ensureAliasmodeChromium: async () => "/fake/runtimes/chromium-155/chrome.exe",
+    chromiumSandboxBlocked: () => false,
+    captureFingerprint: async () => null,
+    lookupExitLocation: async () => ({ timezone: "America/Chicago", country: "US", ip: "45.58.227.192" }),
+  });
+  await launcher.start(profile.id);
+  expect(spawnedArgs[0]!.filter((arg) => arg.startsWith("--fingerprint-timezone="))).toEqual(["--fingerprint-timezone=America/Los_Angeles"]);
+  expect(store.getProfile(profile.id)!.timezone).toBe("america/los_angeles");
+  await launcher.stop(profile.id);
+  store.close();
+});
+
 test("a proxied Chromium launch moves the default language to the proxy exit's, and keeps a typed language or the saved one without an answer", async () => {
   const proxy = { type: "http" as const, host: "proxy.example", port: "8080", user: "", pass: "" };
   const launch = async (locale: string, exit: ExitLocation | null) => {
@@ -6263,4 +6290,116 @@ test("on a computer that draws in software, AliasMode Chromium shows the host's 
     expect(other.args).not.toContain("--disable-gpu-rasterization");
   }
   expect((await launch("linux", "windows", true)).probed).toEqual([]);
+});
+
+test("start() persists extensions.ui.developer_mode for local uploads and userScripts extensions without clobbering existing prefs", async () => {
+  const store = seeded();
+  makeDirect(store);
+  const f = fleet();
+  const launcher = newLauncher(store, f, []);
+  const extRoot = mkdtempSync(join(tmpdir(), "aliasmode-ext-devmode-"));
+  const localDir = join(extRoot, "ext0123456789ab");
+  mkdirSync(localDir, { recursive: true });
+  writeFileSync(join(localDir, "manifest.json"), JSON.stringify({ manifest_version: 3, name: "Local Ext", version: "1" }));
+  store.addExtension({ id: "ext0123456789ab", name: "Local Ext", loadDir: localDir });
+  const profile = store.getProfile("k1d0cd11")!;
+  store.upsertProfile({ ...profile, extensions: ["ext0123456789ab"] });
+
+  const defaultDir = join(launcher.userDataDir(profile.id), "Default");
+  const prefsFile = join(defaultDir, "Preferences");
+  mkdirSync(defaultDir, { recursive: true });
+  writeFileSync(prefsFile, JSON.stringify({
+    extensions: {
+      settings: { keepme: { state: 1 } },
+      ui: { other_flag: true },
+    },
+    unrelated: "preserved",
+  }));
+
+  try {
+    await launcher.start(profile.id);
+    const prefs = JSON.parse(readFileSync(prefsFile, "utf8"));
+    expect(prefs).toEqual({
+      extensions: {
+        settings: { keepme: { state: 1 } },
+        ui: { other_flag: true, developer_mode: true },
+      },
+      unrelated: "preserved",
+    });
+    expect(readdirSync(defaultDir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    expect(await launcher.stop(profile.id)).toBe(true);
+
+    // Re-launching when developer_mode is already true avoids unnecessary rewrites.
+    const beforeIno = process.platform === "win32" ? undefined : statSync(prefsFile).ino;
+    await launcher.start(profile.id);
+    if (beforeIno !== undefined) expect(statSync(prefsFile).ino).toBe(beforeIno);
+    expect(await launcher.stop(profile.id)).toBe(true);
+
+    // A Web Store extension requesting userScripts also enables developer_mode, even if extensions.ui was non-object.
+    const userScriptsId = "aapbdbdomjkkjkaonfhkkikfgjllcleb";
+    const userScriptsDir = join(extRoot, userScriptsId);
+    mkdirSync(userScriptsDir, { recursive: true });
+    writeFileSync(join(userScriptsDir, "manifest.json"), JSON.stringify({
+      manifest_version: 3,
+      name: "Script Runner",
+      version: "1",
+      permissions: ["userScripts"],
+    }));
+    store.addExtension({ id: userScriptsId, name: "Script Runner", loadDir: userScriptsDir });
+    store.upsertProfile({ ...store.getProfile(profile.id)!, extensions: [userScriptsId] });
+    writeFileSync(prefsFile, JSON.stringify({ extensions: { settings: { ok: 1 }, ui: "corrupt" } }));
+
+    await launcher.start(profile.id);
+    expect(JSON.parse(readFileSync(prefsFile, "utf8"))).toEqual({
+      extensions: { settings: { ok: 1 }, ui: { developer_mode: true } },
+    });
+    expect(await launcher.stop(profile.id)).toBe(true);
+  } finally {
+    await launcher.stop(profile.id).catch(() => {});
+    rmSync(extRoot, { recursive: true, force: true });
+    rmSync(testDataRoot(store), { recursive: true, force: true });
+    store.close();
+  }
+});
+
+test("start() does not enable or clear extensions.ui.developer_mode for standard Web Store extensions or manual toggles", async () => {
+  const store = seeded();
+  makeDirect(store);
+  const f = fleet();
+  const launcher = newLauncher(store, f, []);
+  const extRoot = mkdtempSync(join(tmpdir(), "aliasmode-ext-nodevmode-"));
+  const storeId = "aapbdbdomjkkjkaonfhkkikfgjllcleb";
+  const storeDir = join(extRoot, storeId);
+  mkdirSync(storeDir, { recursive: true });
+  writeFileSync(join(storeDir, "manifest.json"), JSON.stringify({
+    manifest_version: 3,
+    name: "Store Ext",
+    version: "1",
+    permissions: ["storage"],
+  }));
+  store.addExtension({ id: storeId, name: "Store Ext", loadDir: storeDir });
+  const profile = store.getProfile("k1d0cd11")!;
+  store.upsertProfile({ ...profile, extensions: [storeId] });
+
+  try {
+    // Fresh profile with only a standard Web Store extension: Default/Preferences is not created.
+    await launcher.start(profile.id);
+    const prefsFile = join(launcher.userDataDir(profile.id), "Default", "Preferences");
+    expect(existsSync(prefsFile)).toBe(false);
+    expect(await launcher.stop(profile.id)).toBe(true);
+
+    // If the user manually enabled developer_mode, launch must NOT force it back to false.
+    mkdirSync(join(launcher.userDataDir(profile.id), "Default"), { recursive: true });
+    writeFileSync(prefsFile, JSON.stringify({ extensions: { ui: { developer_mode: true } } }));
+    store.upsertProfile({ ...store.getProfile(profile.id)!, extensions: [] });
+
+    await launcher.start(profile.id);
+    expect(JSON.parse(readFileSync(prefsFile, "utf8")).extensions.ui.developer_mode).toBe(true);
+    expect(await launcher.stop(profile.id)).toBe(true);
+  } finally {
+    await launcher.stop(profile.id).catch(() => {});
+    rmSync(extRoot, { recursive: true, force: true });
+    rmSync(testDataRoot(store), { recursive: true, force: true });
+    store.close();
+  }
 });

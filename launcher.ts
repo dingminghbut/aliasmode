@@ -35,10 +35,10 @@ import type { CookieRecord, LaunchInfo, LaunchPersona, Profile, ProxySpec } from
 import { cookiesForEngine } from "./parse.ts";
 import type { ProfileStore } from "./store.ts";
 import { lookupProxyExitLocation, profileGeolocation, type ExitLocation, type ProfileGeolocation } from "./geoip.ts";
-import { localeAfterProxyExit } from "./profile-locale.ts";
+import { canonicalTimezone, localeAfterProxyExit } from "./profile-locale.ts";
 import type { AutofillBridge } from "./autofill-bridge.ts";
 import { AUTOFILL_EXTENSION_REVISION, autofillExtensionDir } from "./autofill-extension.ts";
-import { isFirefoxAddonId } from "./extensions.ts";
+import { extensionNeedsDeveloperMode, isFirefoxAddonId } from "./extensions.ts";
 import { allocatePort, closedLoopbackPorts } from "./ports.ts";
 import {
   chromiumHasExitSwitches, chromiumMediaArgs, DEFAULT_WINDOW_HEIGHT_SCALE, DEFAULT_WINDOW_WIDTH_SCALE, deriveFingerprintFlags, isMobileUserAgent, launchWindowSize,
@@ -1524,6 +1524,8 @@ export class Launcher {
     // that drew a small seed resolution (e.g. 1366 -> 683px) from opening as an unusable sliver.
     // Chromium 155 on a scaled Windows display measures both in CSS pixels; see pageScreen.
     const screen = this.pageScreen(profile);
+    const timezone = canonicalTimezone(profile.timezone);
+    const fingerprintProfile = timezone !== screen.timezone ? { ...screen, timezone } : screen;
     const [winW, winH] = launchWindowSize(screen.screenWidth, screen.screenHeight, this.windowWidthScale, this.windowHeightScale);
     const args = [
       `--remote-debugging-port=${port}`,
@@ -1546,7 +1548,7 @@ export class Launcher {
       // and across thousands of Cloud profiles that reached 166 GB on one operator's
       // machine. Cookies/site data are separate stores; this only trims asset caching.
       `--disk-cache-size=${20 * 1024 * 1024}`,
-      ...deriveFingerprintFlags(screen, undefined, softwareHost),
+      ...deriveFingerprintFlags(fingerprintProfile, undefined, softwareHost),
       // On a computer that draws in software, the profile's Windows text bucket (real-variation.ts).
       ...(softwareHost && this.hostPlatform === "win32" ? chromiumTextBucketArgs(textBucket(profile.fingerprintSeed, "windows")) : []),
       // Only profiles made with the engine's second media device table; the rest keep their devices.
@@ -2191,20 +2193,22 @@ export class Launcher {
     const proxy = profile.proxy;
     const lookupExit = () => proxy && this.lookupExitLocationFn ? this.lookupExitLocationFn(proxy).catch(() => null) : Promise.resolve(null);
     let exit = await lookupExit();
+    const savedTimezone = canonicalTimezone(profile.timezone);
     const needsExitIp = !!proxy && (profile.engine === "firefox" || this.chromiumWebRtcIp(profile));
-    const needsExitTimezone = !!proxy && !!this.lookupExitLocationFn && !profile.timezoneManual && (!profile.timezone || profile.timezone === this.hostTimezone);
+    const needsExitTimezone = !!proxy && !!this.lookupExitLocationFn && !profile.timezoneManual && (!savedTimezone || savedTimezone === canonicalTimezone(this.hostTimezone));
     // Without the exit IP, WebRTC behind the proxy finds no address at all, which a real browser
     // never shows, and a timezone that is still this computer's would show next to the proxy's IP.
     // A slow lookup gets more time through the proxy; a failed one is asked again after a minute.
     if ((needsExitIp && !exit?.ip) || (needsExitTimezone && !exit?.timezone)) exit = await lookupExit();
-    if (exit?.timezone && exit.timezone !== profile.timezone && !profile.timezoneManual) {
+    const exitTimezone = exit?.timezone ? canonicalTimezone(exit.timezone) : "";
+    if (exitTimezone && exitTimezone !== savedTimezone && !profile.timezoneManual) {
       const unchanged = this.requireUnchangedProfile(profileId, profileSnapshot, "proxy exit lookup");
-      const updated = { ...unchanged, timezone: exit.timezone, locale: localeAfterProxyExit(unchanged, exit) };
+      const updated = { ...unchanged, timezone: exitTimezone, locale: localeAfterProxyExit(unchanged, { ...exit!, timezone: exitTimezone }) };
       syncFirefoxTimezone(updated);
       this.store.upsertProfile(updated);
       profile = this.store.getProfile(profileId)!;
       profileSnapshot = JSON.stringify(profile);
-      this.log(`profile ${profileId} timezone set to ${exit.timezone}${profile.locale !== unchanged.locale ? ` and language to ${profile.locale}` : ""} from its proxy exit`);
+      this.log(`profile ${profileId} timezone set to ${exitTimezone}${profile.locale !== unchanged.locale ? ` and language to ${profile.locale}` : ""} from its proxy exit`);
     }
     // Still no answer: the browser opens, and the user is told.
     if (needsExitTimezone && !exit?.timezone) this.startWarnings.set(profileId, PROXY_TIMEZONE_WARNING);
@@ -2286,6 +2290,7 @@ export class Launcher {
 
     if (profile.proxy) await this.persistWebRtcPolicyPreference(profileId);
     await this.persistImagesPreference(profileId, !!profile.blockMedia);
+    await this.persistExtensionsDeveloperModePreference(profileId, this.profileNeedsExtensionsDeveloperMode(profile));
 
     // Identity bookmark (#2): `<name> · #<serial>` on a visible bookmark bar, pointing at the card.
     if (SESSION_LAUNCH) {
@@ -4486,6 +4491,66 @@ export class Launcher {
     mkdirSync(join(base, "Default"), { recursive: true });
     try { await writeFileAtomic(file, JSON.stringify(prefs)); }
     catch (error) { throw new Error(`cannot persist image setting for ${profileId}: ${error instanceof Error ? error.message : error}`); }
+  }
+
+  private profileNeedsExtensionsDeveloperMode(profile: Profile): boolean {
+    for (const id of profile.extensions ?? []) {
+      if (isFirefoxAddonId(id)) continue;
+      const extension = this.store.getExtension(id);
+      if (extension && extensionNeedsDeveloperMode(extension.id, extension.loadDir)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Enable `extensions.ui.developer_mode` in Default/Preferences when the profile has assigned
+   * local/file-uploaded extensions or extensions requesting `userScripts`. Never forces it off
+   * when disabled so a user's manual toggle stays intact. On Windows/macOS Chromium, this pref
+   * is also tracked in Secure Preferences (ENFORCE_ON_LOAD), so existing profiles may require
+   * an engine-side switch to guarantee persistence across pref-hash enforcement.
+   */
+  private async persistExtensionsDeveloperModePreference(profileId: string, enabled: boolean): Promise<void> {
+    if (!enabled) return;
+    const base = this.containedUserDataDir(profileId, "persistExtensionsDeveloperModePreference");
+    if (!base) throw new Error(`cannot persist extensions developer mode for unsafe profile id ${JSON.stringify(profileId)}`);
+    const dir = join(base, "Default");
+    const file = join(dir, "Preferences");
+    let parsed: unknown = {};
+    if (existsSync(file)) {
+      try {
+        parsed = JSON.parse(readFileSync(file, "utf8"));
+      } catch (error) {
+        throw new Error(
+          `cannot persist extensions developer mode for ${profileId}: Preferences is unreadable (${error instanceof Error ? error.message : error})`,
+        );
+      }
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`cannot persist extensions developer mode for ${profileId}: Preferences root is not an object`);
+    }
+    const prefs = parsed as Record<string, unknown>;
+    const priorExtensions = prefs.extensions && typeof prefs.extensions === "object" && !Array.isArray(prefs.extensions)
+      ? (prefs.extensions as Record<string, unknown>)
+      : {};
+    const priorUi = priorExtensions.ui && typeof priorExtensions.ui === "object" && !Array.isArray(priorExtensions.ui)
+      ? (priorExtensions.ui as Record<string, unknown>)
+      : {};
+    if (priorUi.developer_mode === true) return;
+    prefs.extensions = {
+      ...priorExtensions,
+      ui: {
+        ...priorUi,
+        developer_mode: true,
+      },
+    };
+    mkdirSync(dir, { recursive: true });
+    try {
+      await writeFileAtomic(file, JSON.stringify(prefs));
+    } catch (error) {
+      throw new Error(
+        `cannot persist extensions developer mode for ${profileId}: ${error instanceof Error ? error.message : error}`,
+      );
+    }
   }
 
   /** Persist the WebRTC routing floor as profile state as well as argv state. */
