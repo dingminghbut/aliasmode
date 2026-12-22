@@ -21,6 +21,7 @@ import type {
   AgentConversationSummary,
   AgentMessage,
   AgentSecretKind,
+  AgentSecretRequest,
   AgentSecretSaveInput,
   AgentSecretSummary,
   AgentSettingsView,
@@ -59,6 +60,7 @@ export interface UiProfile {
   platform: string;
   /** Free-form custom tags. */
   tags: string[];
+  notes?: string;
   proxy: string | null;
   proxyError?: string;
   timezone: string;
@@ -855,6 +857,7 @@ export interface NewProfileInput {
   cores?: string;
   /** Save proxy traffic: no images, no autoplay. */
   blockMedia?: boolean;
+  notes?: string;
   username?: string;
   password?: string;
   email?: string;
@@ -941,6 +944,7 @@ export interface EditProfile {
   extensions: string[];
   /** Comma-separated custom tags. */
   tags: string;
+  notes?: string;
   /** Operator-chosen "custom NO."; "" falls back to the store serial. Local mode only. */
   customNo?: string;
   /** Stored timezone; blank uses the browser default. */
@@ -1312,6 +1316,7 @@ export type {
   AgentConversationSummary,
   AgentMessage,
   AgentSecretKind,
+  AgentSecretRequest,
   AgentSecretSaveInput,
   AgentSecretSummary,
   AgentSettingsView,
@@ -1372,6 +1377,23 @@ export async function fetchAgentSecrets(): Promise<AgentSecretSummary[]> {
 
 export async function saveAgentSecret(input: AgentSecretSaveInput): Promise<AgentSecretSummary> {
   return (await agentRequest("/ui/api/agent/secrets", { method: "POST", body: JSON.stringify(input) })).secret;
+}
+
+export async function saveAgentSecrets(secrets: AgentSecretSaveInput[]): Promise<AgentSecretSummary[]> {
+  return (await agentRequest("/ui/api/agent/secrets/batch", { method: "POST", body: JSON.stringify({ secrets }) })).secrets;
+}
+
+/** Answers the agent's request for a secret; without `secret` or `secretId` the request is skipped. */
+export async function answerAgentSecretRequest(id: string, answer: { callId: string; secret?: AgentSecretSaveInput; secretId?: string }): Promise<AgentConversation> {
+  return (await agentRequest(`/ui/api/agent/conversations/${encodeURIComponent(id)}/secret`, { method: "POST", body: JSON.stringify(answer) })).conversation;
+}
+
+export async function fetchAgentModels(input: { baseUrl: string; apiKey?: string }): Promise<string[]> {
+  return (await agentRequest("/ui/api/agent/models", { method: "POST", body: JSON.stringify(input) })).models ?? [];
+}
+
+export async function testAgentModel(input: { baseUrl: string; model: string; apiKey?: string }): Promise<void> {
+  await agentRequest("/ui/api/agent/settings/test", { method: "POST", body: JSON.stringify(input) });
 }
 
 export async function deleteAgentSecret(id: string): Promise<void> {

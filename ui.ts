@@ -9,7 +9,7 @@
  * cookie values, or proxy credentials. Same rule the `inspect` command follows.
  */
 
-import { BrowserLaunchError, defaultSetCookies, launchIdentityChanged, type Launcher } from "./launcher.ts";
+import { LaunchCancelled, BrowserLaunchError, defaultSetCookies, launchIdentityChanged, type Launcher } from "./launcher.ts";
 import type { ProfileStore } from "./store.ts";
 import type { AutomationHealthStatus } from "./remote-types.ts";
 import type { RemoteCoordinator } from "./remote.ts";
@@ -182,6 +182,7 @@ export function listUiProfiles(store: ProfileStore): UiProfile[] {
       group: p.group,
       platform: p.platform ?? "",
       tags: p.tags ?? [],
+      ...(p.notes ? { notes: p.notes } : {}),
       proxy: p.proxy ? proxyHostPort(p.proxy) : null,
       ...(p.proxyError ? { proxyError: p.proxyError } : {}),
       timezone: p.timezone,
@@ -515,6 +516,7 @@ function profileEditView(p: Profile) {
     resolution: `${p.screenWidth}*${p.screenHeight}`,
     extensions: p.extensions ?? [],
     tags: (p.tags ?? []).join(", "),
+    notes: p.notes ?? "",
     customNo: p.customNo ?? "",
     platformOs: p.platformOs ?? "",
     timezone: p.timezone,
@@ -617,6 +619,7 @@ function applyEdits(p: Profile, set: Record<string, unknown>): boolean {
       ? set.tags.map(String)
       : String(set.tags ?? "").split(",").map((t) => t.trim()).filter(Boolean);
   }
+  if ("notes" in set) p.notes = String(set.notes ?? "").trim();
   if ("customNo" in set) p.customNo = parseStrictCustomNo(set.customNo);
   return proxyChanged;
 }
@@ -838,6 +841,16 @@ export async function handleUiRequest(
       if (pathname === "/ui/api/agent/secrets" && req.method === "POST") {
         return noStoreJson({ ok: true, secret: agent.saveSecret(await req.json()) });
       }
+      if (pathname === "/ui/api/agent/secrets/batch" && req.method === "POST") {
+        return noStoreJson({ ok: true, secrets: agent.saveSecrets((await req.json())?.secrets) });
+      }
+      if (pathname === "/ui/api/agent/models" && req.method === "POST") {
+        return noStoreJson({ ok: true, models: await agent.ownModels(await req.json()) });
+      }
+      if (pathname === "/ui/api/agent/settings/test" && req.method === "POST") {
+        await agent.testOwnModel(await req.json());
+        return noStoreJson({ ok: true });
+      }
       const secretMatch = pathname.match(/^\/ui\/api\/agent\/secrets\/([^/]+)$/);
       if (secretMatch && req.method === "DELETE") {
         agent.deleteSecret(decodeURIComponent(secretMatch[1]!));
@@ -846,7 +859,7 @@ export async function handleUiRequest(
       if (pathname === "/ui/api/agent/conversations" && req.method === "POST") {
         return noStoreJson({ ok: true, conversation: agent.start((await req.json())?.prompt) });
       }
-      const match = pathname.match(/^\/ui\/api\/agent\/conversations\/([^/]+)(?:\/(messages|resume|stop))?$/);
+      const match = pathname.match(/^\/ui\/api\/agent\/conversations\/([^/]+)(?:\/(messages|resume|stop|secret))?$/);
       if (match) {
         const id = decodeURIComponent(match[1]!);
         const action = match[2];
@@ -857,6 +870,9 @@ export async function handleUiRequest(
         }
         if (action === "messages" && req.method === "POST") {
           return noStoreJson({ ok: true, conversation: agent.send(id, (await req.json())?.prompt) });
+        }
+        if (action === "secret" && req.method === "POST") {
+          return noStoreJson({ ok: true, conversation: agent.answerSecretRequest(id, await req.json()) });
         }
         if (action === "resume" && req.method === "POST") return noStoreJson({ ok: true, conversation: agent.resume(id) });
         if (action === "stop" && req.method === "POST") return noStoreJson({ ok: true, conversation: await agent.stop(id) });
@@ -2904,7 +2920,7 @@ export async function handleUiRequest(
           if (result.ok) options.scripts?.scheduler?.enqueueOpen(id);
           return result.ok
             ? openResponse(store.getProfile(id), result)
-            : Response.json({ ok: false, error: result.error ?? "open failed" }, { status: 500 });
+            : Response.json({ ok: false, error: result.error ?? "open failed", ...(result.cancelled ? { cancelled: true } : {}) }, { status: result.cancelled ? 409 : 500 });
         }
         if (action[2] === "close") {
           return cloudCloseResponse(await options.cloudBrowser.close(id));
@@ -2959,6 +2975,7 @@ export async function handleUiRequest(
       const r = await launcher.clearCache(id);
       return Response.json({ ok: true, cleared: r.cleared });
     } catch (e) {
+      if (e instanceof LaunchCancelled) return Response.json({ ok: false, cancelled: true, error: e.message }, { status: 409 });
       // A preflight refusal says what happened and what to do instead of its bare code.
       return Response.json({ ok: false, error: e instanceof BrowserLaunchError && e.guidance ? e.guidance : msg(e) }, { status: 500 });
     }

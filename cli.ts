@@ -2653,7 +2653,11 @@ async function main() {
     return;
   }
   if (cmd === "__cloud-launcher-smoke") {
-    await runCloudLauncherSmoke(paths, rest);
+    await runCloudLauncherSmoke(paths, rest).catch((error) => {
+      // Synthetic profile and session: the reason is safe to print, and the CLI prints none itself.
+      console.error(`[aliasmode] Cloud launcher smoke failed: ${error instanceof Error ? error.message : String(error)}`);
+      throw error;
+    });
     console.log(has(rest, "windows-window-acceptance")
       ? "installed CloakBrowser search provider, native minimize, background page, session capture, target, HWND, and foreground acceptance passed"
       : "compiled sidecar opened, restored, captured, and closed a fresh and repeated cached Cloud profile");
@@ -2842,6 +2846,7 @@ async function main() {
             admission: lifecycleAdmission!,
             store,
             launcher,
+            cancelOpens: () => launcher.cancelStarts(),
             remoteShutdown: (remainingMs) => drainRemoteShutdown(
               () => coord.releaseAll(),
               { maxDrainMs: Math.min(shutdownTimeoutMs, remainingMs) },
@@ -2943,6 +2948,7 @@ async function main() {
             admission: lifecycleAdmission!,
             store,
             launcher,
+            cancelOpens: () => cloudBrowser ? cloudBrowser.cancelOpens() : launcher.cancelStarts(),
             ...(cloudBrowser ? {
               remoteShutdown: (remainingMs: number) => drainRemoteShutdown(
                 async () => {
@@ -3000,6 +3006,7 @@ async function main() {
           admission: lifecycleAdmission!,
           store,
           launcher,
+          cancelOpens: () => launcher.cancelStarts(),
           stopInbox,
         }), desktopHealth, assignedPort, desktopCredentials!);
       }

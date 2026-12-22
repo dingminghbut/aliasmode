@@ -11,9 +11,10 @@ import { PendingSyncQueue } from "./pending-sync.ts";
 import { profileGeolocation, type ExitLocation } from "./geoip.ts";
 import { autofillExtensionDir } from "./autofill-extension.ts";
 import {
-  BrowserLaunchError,
+  LaunchCancelled, BrowserLaunchError,
   Launcher as ProductionLauncher,
   buildWindowLabel,
+  profileBadge,
   profileDisplayNo,
   collectLinuxProcessTree,
   createInFlightSnapshotReader,
@@ -3112,14 +3113,16 @@ test("stop-start-stop preserves generation order and tears down the queued repla
   const firstStop = launcher.stop("k1d0cd11");
   await firstKillEntered;
   const restart = launcher.start("k1d0cd11");
+  restart.catch(() => {});
   const secondStop = launcher.stop("k1d0cd11");
   releaseFirstKill();
 
   expect(await firstStop).toBe(true);
-  await restart;
+  // The stop ends the queued start before it spawns a browser.
+  await expect(restart).rejects.toBeInstanceOf(LaunchCancelled);
   expect(await secondStop).toBe(true);
-  expect(spawns).toBe(2);
-  expect(kills).toBe(2);
+  expect(spawns).toBe(1);
+  expect(kills).toBe(1);
   expect(store.getLaunch("k1d0cd11")).toBeNull();
   store.close();
 });
@@ -3279,7 +3282,7 @@ test("a synchronously reentrant start sees the registered single-flight transiti
   store.close();
 });
 
-test("stop waits for an in-flight proxied start and tears down what it creates", async () => {
+test("stop cancels an in-flight proxied start and leaves no browser", async () => {
   const store = seeded();
   const f = fleet();
   const args: string[][] = [];
@@ -3289,11 +3292,67 @@ test("stop waits for an in-flight proxied start and tears down what it creates",
   // SAMPLE uses an authenticated proxy, so start() yields while its loopback
   // relay begins listening — before the process handle/launch row exist.
   const starting = launcher.start("k1d0cd11");
+  starting.catch(() => {});
   const stopping = launcher.stop("k1d0cd11");
-  await Promise.all([starting, stopping]);
+  await expect(starting).rejects.toBeInstanceOf(LaunchCancelled);
+  expect(await stopping).toBe(true);
 
-  expect(args.length).toBe(1);
-  expect(killed.length).toBe(1);
+  expect(killed.length).toBe(args.length);
+  expect(store.getLaunch("k1d0cd11")).toBeNull();
+  store.close();
+});
+
+test("stop closes a browser whose first page still loads, cleanly and at once; the profile opens again", async () => {
+  const store = seeded();
+  makeDirect(store);
+  const f = fleet();
+  const args: string[][] = [];
+  const killed: number[] = [];
+  const closed: string[] = [];
+  let pageLoading!: () => void;
+  const loading = new Promise<void>((resolve) => { pageLoading = resolve; });
+  let hang = true;
+  const launcher = newLauncher(store, f, args, killed, undefined, {
+    hostPlatform: "win32",
+    navigate: () => hang ? (pageLoading(), new Promise<void>(() => {})) : Promise.resolve(),
+    browserClose: async (ws) => { closed.push(ws); f.crash(store.getLaunch("k1d0cd11")!.debugPort); return true; },
+  });
+  const starting = launcher.start("k1d0cd11", ["https://example.com/"]);
+  starting.catch(() => {});
+  await loading;
+  // The dashboard passes the launch it sees, as here.
+  expect(await launcher.stop("k1d0cd11", store.getLaunch("k1d0cd11")!)).toBe(true);
+  await expect(starting).rejects.toBeInstanceOf(LaunchCancelled);
+  expect(closed).toHaveLength(1);
+  expect(killed).toEqual([]);
+  expect(store.getLaunch("k1d0cd11")).toBeNull();
+
+  hang = false;
+  await launcher.start("k1d0cd11", ["https://example.com/"]);
+  expect(args).toHaveLength(2);
+  expect(store.getLaunch("k1d0cd11")).not.toBeNull();
+  store.close();
+});
+
+test("a browser the user closes during its open ends that open", async () => {
+  const store = seeded();
+  makeDirect(store);
+  const f = fleet();
+  let pageLoading!: () => void;
+  const loading = new Promise<void>((resolve) => { pageLoading = resolve; });
+  const launcher = newLauncher(store, f, [], [], undefined, {
+    hostPlatform: "win32",
+    navigate: () => { pageLoading(); return new Promise<void>(() => {}); },
+    browserClose: async () => true,
+  });
+  const starting = launcher.start("k1d0cd11", ["https://example.com/"]);
+  starting.catch(() => {});
+  await loading;
+  const launch = store.getLaunch("k1d0cd11")!;
+  store.recordLaunch({ ...launch, startedAt: launch.startedAt - 10_000 });
+  f.crash(launch.debugPort);
+  await launcher.reconcileOrphans();
+  await expect(starting).rejects.toBeInstanceOf(LaunchCancelled);
   expect(store.getLaunch("k1d0cd11")).toBeNull();
   store.close();
 });
@@ -4853,6 +4912,17 @@ test("profileDisplayNo prefers the operator's custom NO. over the store serial",
   expect(profileDisplayNo("", null)).toBe(null); // neither is known
 });
 
+test("profileBadge names a profile in at most three characters", () => {
+  expect(["7", "42", "318"].map((no) => profileBadge("sophie", no))).toEqual(["7", "42", "318"]);
+  expect(profileBadge("sophie", "907341")).toBe("341"); // a long number: its last digits, which differ between neighbours
+  expect(profileBadge("sophie", "A7")).toBe("A7"); // a short identifier as typed
+  expect(profileBadge("sophie", "shop-1204")).toBe("204");
+  expect(profileBadge("sophie", "Ventas USA")).toBe("VU");
+  expect(profileBadge("sophie", "marketing")).toBe("MA");
+  expect(profileBadge("Sophie Miller", null)).toBe("SM"); // no number known: the name
+  expect(profileBadge("", null)).toBeUndefined();
+});
+
 test("buildWindowLabel carries a custom NO. into the window title", () => {
   expect(buildWindowLabel("sophie", "907341")).toBe("sophie · #907341 — ");
   expect(buildWindowLabel("sophie", "")).toBe("sophie — "); // empty is not a number
@@ -5548,7 +5618,7 @@ test("Chromium 155 on a scaled Windows display reports the screen in CSS pixels,
   ]);
 });
 
-test("only Chromium 155 gets a window label and taskbar badge, through launch switches", async () => {
+test("only Chromium 155 gets a window label and icon badge, through launch switches", async () => {
   const launch = async (hostPlatform: NodeJS.Platform, engine: "aliasmode" | "cloakbrowser") => {
     const store = new ProfileStore(":memory:");
     const chromium155 = { ...buildNewProfile({ chromiumRuntime: "aliasmode" }, () => false), name: "sophie" };
